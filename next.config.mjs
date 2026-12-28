@@ -1,0 +1,19 @@
+export default {
+  serverExternalPackages: ["pdfkit"],
+  devIndicators: false,
+  poweredByHeader: false,
+  ...(process.env.CODEX_PREVIEW_HOST
+    ? { allowedDevOrigins: [process.env.CODEX_PREVIEW_HOST] }
+    : {}),
+  async headers() {
+    return [
+      {
+        source: "/:path*",
+        headers: [
+          { key: "X-Content-Type-Options", value: "nosniff" },
+          { key: "Referrer-Policy", value: "no-referrer" },
+        ],
+      },
+    ];
+  },
+};
