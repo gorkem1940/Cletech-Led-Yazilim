@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { Client } from "@libsql/client";
 import { randomBytes } from "node:crypto";
 import {
   frames,
@@ -9,22 +9,26 @@ import {
 import type { Device } from "./controller-matching.ts";
 import { schemaForPrices } from "./price-list.ts";
 
-export function frameCatalog(db: DatabaseSync, scope: string): FrameCatalog {
+export async function frameCatalog(
+  db: Client,
+  scope: string,
+): Promise<FrameCatalog> {
   const catalog: Record<keyof FrameCatalog, FrameOption[]> = {
     indoor: [...frames.indoor],
     outdoor: [...frames.outdoor],
   };
-  for (const row of db
-    .prepare(
-      "SELECT code,area,name,iconVersion FROM chassis WHERE scope=? ORDER BY rowid",
-    )
-    .all(scope)) {
-    const list = catalog[row.area as keyof FrameCatalog];
-    const i = list.findIndex(([code]) => code === row.code);
+  const res = await db.execute({
+    sql: "SELECT code,area,name,iconVersion FROM chassis WHERE scope=? ORDER BY rowid",
+    args: [scope],
+  });
+  for (const row of res.rows) {
+    const list = catalog[String(row.area) as keyof FrameCatalog];
+    const code = String(row.code);
+    const i = list.findIndex(([c]) => c === code);
     const icon = row.iconVersion
-      ? "/api?frame=" + row.code + "&v=" + row.iconVersion
+      ? "/api?frame=" + code + "&v=" + row.iconVersion
       : undefined;
-    list[i < 0 ? list.length : i] = [String(row.code), String(row.name), icon];
+    list[i < 0 ? list.length : i] = [code, String(row.name), icon];
   }
   return catalog;
 }
@@ -48,7 +52,7 @@ async function iconBytes(icon: string) {
 }
 
 export async function saveFrame(
-  db: DatabaseSync,
+  db: Client,
   scope: string,
   input: FrameInput,
   revision: number,
@@ -60,7 +64,7 @@ export async function saveFrame(
   if (typeof input.icon === "string" && !bytes)
     return "İkon yüklenemedi. En fazla 2 MB ve 16 megapiksel boyutunda tek kare PNG, JPEG veya WebP seçin.";
   const code = input.id ?? input.area + "-" + randomBytes(8).toString("hex");
-  const catalog = frameCatalog(db, scope);
+  const catalog = await frameCatalog(db, scope);
   const list = catalog[input.area];
   if (input.id && !list.some(([id]) => id === input.id))
     return "Şase bu mekânda bulunamadı.";
@@ -70,45 +74,47 @@ export async function saveFrame(
     list.some(([id, name]) => id !== input.id && key(name) === key(input.name))
   )
     return "Bu mekânda aynı adlı bir şase var.";
-  const current = db
-    .prepare("SELECT data,revision FROM unit_prices WHERE scope=?")
-    .get(scope)!;
-  if (current.revision !== revision)
+  const currentRes = await db.execute({
+    sql: "SELECT data,revision FROM unit_prices WHERE scope=?",
+    args: [scope],
+  });
+  const current = currentRes.rows[0]!;
+  if (Number(current.revision) !== revision)
     return "Fiyatlar değişti. Sayfayı yenileyin.";
   const stored = JSON.parse(String(current.data));
   const prices = schemaForPrices(catalog, custom, stored).parse(stored);
   prices["frame." + code] = input.frame;
   prices["labor." + code] = input.labor;
   // Commit the catalog, both unit prices, and the revision together.
-  db.exec("BEGIN IMMEDIATE");
+  const tx = await db.transaction("write");
   try {
-    const changed = db
-      .prepare(
-        "UPDATE unit_prices SET data=?,revision=revision+1 WHERE scope=? AND revision=?",
-      )
-      .run(JSON.stringify(prices), scope, revision);
-    if (!changed.changes) {
-      db.exec("ROLLBACK");
+    const changed = await tx.execute({
+      sql: "UPDATE unit_prices SET data=?,revision=revision+1 WHERE scope=? AND revision=?",
+      args: [JSON.stringify(prices), scope, revision],
+    });
+    if (!changed.rowsAffected) {
+      await tx.rollback();
       return "Fiyatlar değişti. Sayfayı yenileyin.";
     }
-    db.prepare(
-      `INSERT INTO chassis(scope,code,area,name,icon,iconVersion) VALUES(?,?,?,?,?,?)
+    await tx.execute({
+      sql: `INSERT INTO chassis(scope,code,area,name,icon,iconVersion) VALUES(?,?,?,?,?,?)
      ON CONFLICT(scope,code) DO UPDATE SET name=excluded.name,
      icon=CASE WHEN ? THEN excluded.icon ELSE chassis.icon END,
      iconVersion=CASE WHEN ? THEN excluded.iconVersion ELSE chassis.iconVersion END`,
-    ).run(
-      scope,
-      code,
-      input.area,
-      input.name,
-      bytes ?? null,
-      bytes ? revision + 1 : null,
-      Number(input.icon !== undefined),
-      Number(input.icon !== undefined),
-    );
-    db.exec("COMMIT");
+      args: [
+        scope,
+        code,
+        input.area,
+        input.name,
+        bytes ? new Uint8Array(bytes) : null,
+        bytes ? revision + 1 : null,
+        Number(input.icon !== undefined),
+        Number(input.icon !== undefined),
+      ],
+    });
+    await tx.commit();
   } catch (e) {
-    db.exec("ROLLBACK");
+    await tx.rollback();
     throw e;
   }
 }
